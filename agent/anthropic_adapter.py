@@ -11,6 +11,7 @@ import os
 import re
 import shutil
 import subprocess
+import time
 from contextlib import suppress
 from copy import copy as _shallow_copy
 from typing import Any, Dict, List, Optional
@@ -862,15 +863,37 @@ class _UsageNormalizingStream:
             yield event
 
 
-def normalize_stream_usage(message_stream: Any) -> Any:
+def _stamp_every_sse_frame(raw: Any, liveness: dict[str, float]) -> None:
+    """Stamp ``liveness["t"]`` for every decoded SSE frame, ``ping`` keepalives included.
+
+    The SDK's raw ``Stream`` drops ``ping`` before yielding anything, so a server that is still
+    thinking or buffering tool input and only sends pings looks silent to the stale-stream
+    watchdog, which then kills a live connection (#165723). The SSE decoder is the one place a
+    keepalive is visible; it is looked up when iteration starts, so wrapping it here is in time."""
+    iter_events = getattr(raw, "_iter_events", None)
+    if not callable(iter_events):
+        return
+
+    def _iter_events_stamped():
+        for sse in iter_events():
+            liveness["t"] = time.time()
+            yield sse
+
+    raw._iter_events = _iter_events_stamped
+
+
+def normalize_stream_usage(message_stream: Any, *, liveness: Optional[dict[str, float]] = None) -> Any:
     """Patch ``usage: null`` on raw SSE events before the SDK accumulates them.
 
     Anthropic-compatible providers (MiniMax) send ``usage: null`` on message_start and/or
     message_delta; the SDK's accumulate_event() then dies on ``usage.output_tokens`` mid-
-    iteration (#60683). Wraps ``MessageStream._raw_stream`` in place; no-op for other shapes."""
+    iteration (#60683). Wraps ``MessageStream._raw_stream`` in place; no-op for other shapes.
+    With *liveness*, ``liveness["t"]`` is stamped on every SSE frame, keepalives included."""
     raw = getattr(message_stream, "_raw_stream", None)
     if raw is None or not hasattr(raw, "__iter__"):
         return message_stream
+    if liveness is not None:
+        _stamp_every_sse_frame(raw, liveness)
     message_stream._raw_stream = _UsageNormalizingStream(raw)
     return message_stream
 
